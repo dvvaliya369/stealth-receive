@@ -25,8 +25,46 @@ export type ScanHit = {
 export type ScanMiss = { match: false; reason: string };
 
 /**
+ * Thrown when `scanAnnouncement` is asked for the spend key (`pSpend`) and the Announcement's
+ * ephemeral public key is not a valid secp256k1 point. Without `pSpend` the same input is a miss.
+ *
+ * The Announcer is permissionless, so anyone can emit an Announcement with junk key bytes. A caller
+ * that loops over raw logs and calls `scanAnnouncement` with `pSpend` should catch this error and
+ * skip the log; `scanAnnouncements` already does.
+ *
+ * @example
+ * try {
+ *   r = scanAnnouncement({ pView, pSpend, PSpend, ephemeralPublicKey, expectedTag });
+ * } catch (e) {
+ *   if (e instanceof MalformedEphemeralKeyError) continue; // not a payment, skip this log
+ *   throw e;
+ * }
+ */
+export class MalformedEphemeralKeyError extends Error {
+  readonly reason = "malformed ephemeral key";
+  constructor(detail: string, cause?: unknown) {
+    super(`malformed ephemeral key: ${detail}`);
+    this.name = "MalformedEphemeralKeyError";
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
+/**
  * Recipient: given the view key and an announcement's ephemeral pubkey, recover
  * the shared hash (and, if the spend key is provided, the one-time spend key).
+ *
+ * A malformed `ephemeralPublicKey` (empty, wrong length or prefix, a coordinate >= p, not on the
+ * curve, or the point at infinity) is handled in two ways, depending on `pSpend`:
+ * - without `pSpend`: returns `{ match: false, reason: "malformed ephemeral key" }` and never throws;
+ * - with `pSpend`: throws `MalformedEphemeralKeyError` and returns no key.
+ *
+ * So a caller that loops over Announcer logs itself and passes `pSpend` must catch
+ * `MalformedEphemeralKeyError` for each log, or one bad log stops the loop. `scanAnnouncements`
+ * catches it and skips the log. A bad `pView`, `pSpend` or `PSpend` is the caller's own input and
+ * still throws an ordinary `Error`.
+ *
+ * @throws {MalformedEphemeralKeyError} when `pSpend` is given and `ephemeralPublicKey` is not a valid
+ *   secp256k1 point.
  */
 export function scanAnnouncement(input: {
   pView: string;
@@ -35,7 +73,18 @@ export function scanAnnouncement(input: {
   pSpend?: string;
   PSpend?: string;
 }): ScanHit | ScanMiss {
-  const secret = sharedSecretCompressed(input.pView, pointFromHex(input.ephemeralPublicKey));
+  // The Announcer is permissionless, so the ephemeral key can be any bytes. Scanning reports a miss;
+  // a call that would hand back the spend key (pSpend) refuses with a typed error instead.
+  let ephemeralKey: ReturnType<typeof pointFromHex>;
+  try {
+    ephemeralKey = pointFromHex(input.ephemeralPublicKey);
+  } catch (e) {
+    if (input.pSpend !== undefined) {
+      throw new MalformedEphemeralKeyError(e instanceof Error ? e.message : String(e), e);
+    }
+    return { match: false, reason: "malformed ephemeral key" };
+  }
+  const secret = sharedSecretCompressed(input.pView, ephemeralKey);
   const s_h = hashSharedSecret(secret);
   const tag = viewTagFromSharedHash(s_h);
   if (input.expectedTag !== undefined && input.expectedTag !== null) {
