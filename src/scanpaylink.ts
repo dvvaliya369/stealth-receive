@@ -5,6 +5,7 @@ import { parsePayLink, type ParsedPayLink, type PayLinkChain } from "./paylink.j
 import {
   MAX_GETLOGS_BLOCKS,
   PAY_LINK_SCAN_MAX_PAGES,
+  defaultRereadBlocks,
   payLinkScanConfig,
   payLinkScanFilter,
   payLinkScanStart,
@@ -27,7 +28,7 @@ export type PayLinkScanState = {
   recipient: string;
   /** First block of the scanned range. */
   from: number;
-  /** Last block fully read, or null when nothing has been read yet. The next run starts at lastBlock + 1. */
+  /** Last block asked for, or null when nothing has been read yet. The next run continues at lastBlock + 1 and reads the last `rereadBlocks` again. */
   lastBlock: number | null;
   /** Announcements that belong to these keys (public fields only); payments are re-derived from them. */
   found: ParsedAnnouncement[];
@@ -60,7 +61,7 @@ export type ScanPayLinkRateLimit = {
 };
 
 export type ScanPayLinkOptions = {
-  /** Cursor from an earlier run (result.state). Continues at lastBlock + 1. */
+  /** Cursor from an earlier run (result.state). Continues at lastBlock + 1, after reading the last `rereadBlocks` again. */
   cursor?: PayLinkScanState | null;
   /** Explicit first block (default: payLinkScanStart for the chain, or the cursor). */
   fromBlock?: string | number | bigint;
@@ -70,6 +71,12 @@ export type ScanPayLinkOptions = {
   days?: number | null;
   /** eth_getLogs pages per run (default 40, as /r-scan). */
   maxPages?: number;
+  /**
+   * Blocks before the cursor that a resumed run reads again. Default: 3 minutes of blocks on the link's chain, at least
+   * 64. A node a little behind the head may return the logs it has without an error, and a reorg can replace the last
+   * blocks; a payment there would otherwise never be found. 0 turns it off.
+   */
+  rereadBlocks?: number;
   /** Pause between pages in ms (default 0). */
   pauseMs?: number;
   /** Retries per RPC call after a rate limit (default 5). */
@@ -132,10 +139,12 @@ export function isRateLimitError(e: unknown): boolean {
  * True when a public RPC refuses eth_getLogs because the block range or the result set is too big:
  * "block range too large", "too many results", "query returned more than 10000 results",
  * "exceed maximum block range", "Log response size exceeded" and similar. Checked before rate limits.
+ * False for "block range extends beyond current head block": that node is behind the head, and a smaller page does not help.
  */
 export function isRangeTooLargeError(e: unknown): boolean {
   const o = (e ?? {}) as { message?: unknown; data?: unknown };
   const m = String(typeof o.message === "string" ? o.message : e) + " " + (typeof o.data === "string" ? o.data : "");
+  if (/beyond (the )?(current|latest)\b/iu.test(m)) return false;
   return /block range|range (is )?too (large|big|wide)|range limit|too many (results|logs)|more than \d+ (results|logs)|exceeds? (the )?max(imum)? (block )?range|response size|result(s)? (set )?(is )?too large|limit of \d+ (results|logs)/iu.test(m);
 }
 
@@ -208,6 +217,8 @@ export async function scanPayLink(
   }
   const maxPages = opts.maxPages ?? PAY_LINK_SCAN_MAX_PAGES;
   if (!Number.isSafeInteger(maxPages) || maxPages < 1) throw new Error("maxPages must be an integer >= 1");
+  const reread = opts.rereadBlocks ?? defaultRereadBlocks(cfg);
+  if (!Number.isSafeInteger(reread) || reread < 0) throw new Error("rereadBlocks must be an integer >= 0");
   const retries = Math.max(0, Math.floor(opts.retries ?? 5));
   const backoffMs = Math.max(0, opts.backoffMs ?? 1000);
   const maxBackoffMs = Math.max(backoffMs, opts.maxBackoffMs ?? 30_000);
@@ -291,7 +302,9 @@ export async function scanPayLink(
     foundAddresses.add(addr);
   }
 
-  let a = state.lastBlock === null ? state.from : state.lastBlock + 1;
+  // At most half of this run's pages go to blocks read before, so a run with tiny pages still moves forward.
+  const budget = Math.floor((maxPages * Math.min(cfg.logRange, state.pageSize ?? cfg.logRange)) / 2);
+  let a = state.lastBlock === null ? state.from : Math.max(state.from, state.lastBlock + 1 - Math.min(reread, budget));
   let pages = 0;
   let checked = 0;
   while (a <= head && pages < maxPages) {
@@ -336,7 +349,7 @@ export async function scanPayLink(
         });
       }
     }
-    state.lastBlock = g;
+    state.lastBlock = Math.max(state.lastBlock ?? g, g);
     pages += 1;
     opts.onProgress?.({ from: a, to: g, head, checked, found: foundAddresses.size });
     a = g + 1;
