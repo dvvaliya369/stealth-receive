@@ -15,7 +15,7 @@
  */
 import { buildCommitKeysTx } from '../commitments.js';
 import { checkRecipientPoisoning, getCodeFromProvider, type Eip1193Like, type PoisoningCheck } from '../poisoning.js';
-import { MAX_GETLOGS_BLOCKS, defaultRereadBlocks } from '../paylinkscan.js';
+import { MAX_GETLOGS_BLOCKS, MIN_SAVED_PAGE, defaultRereadBlocks } from '../paylinkscan.js';
 import { isRangeTooLargeError } from '../scanpaylink.js';
 import type { Rpc } from '../commitments.js';
 import { REGISTRY, SCHEME_ID } from './constants.js';
@@ -67,7 +67,10 @@ export type StealthWalletKitOptions = {
   storage: KitStorage;
   /** The wallet account (registrant) the stealth keys belong to. Namespaces storage; never used as an implicit sweep destination (H1/H3). */
   account: string;
-  /** Optional explicit chain id when the provider does not expose eth_chainId. Otherwise read via eth_chainId on each sync. */
+  /**
+   * Optional explicit chain id when the provider does not expose eth_chainId. Otherwise read via eth_chainId on each sync.
+   * With neither, the chain is unknown and `rereadBlocks` is 64, about 13 seconds on Base.
+   */
   chainId?: number | bigint | string;
   /** First block to scan, for example the block of the user's registerKeys. */
   startBlock: number;
@@ -76,7 +79,8 @@ export type StealthWalletKitOptions = {
   /**
    * Blocks before the cursor that every sync reads again. Default: 3 minutes of blocks on the provider's chain, at least
    * 64 (also for a chain this package does not know). A node a little behind the head may return the logs it has without
-   * an error, and a reorg can replace the last blocks; a payment there would otherwise never be found. 0 turns it off.
+   * an error, and a reorg can replace the last blocks; a payment there would otherwise never be found. Uses at most 20
+   * pages. 0 turns it off.
    */
   rereadBlocks?: number;
   announcer?: string;
@@ -172,6 +176,9 @@ export type StealthWalletKit = {
   /** Zero-fill the keys. sync and prepareSweep throw until unlock is called again. */
   lock(): void;
 };
+
+/** Pages per sync for blocks read before. Without a limit, a node that allows 10 blocks per request gets 90 of them on Base. */
+const REREAD_PAGES = 20;
 
 const num = (v: unknown): number => Number(BigInt(String(v)));
 const q = (v: bigint): Hex => `0x${v.toString(16)}`;
@@ -281,15 +288,17 @@ export function createStealthWalletKit(opts: StealthWalletKitOptions): StealthWa
       const { cid, keyCursor, keyPayments, keyPage } = await keysForScope();
       const stored = await storage.get(keyCursor);
       const from = stored != null ? Number(stored) : opts.startBlock;
-      const readFrom = stored != null ? Math.max(Math.min(opts.startBlock, from), from - (opts.rereadBlocks ?? defaultRereadBlocks(cid))) : from;
-      const rawPage = Number((await storage.get(keyPage)) ?? opts.pageSize ?? 5000);
+      const reread = stored != null ? opts.rereadBlocks ?? defaultRereadBlocks(cid) : 0;
+      const readFrom = (size: number): number => Math.max(Math.min(opts.startBlock, from), from - Math.min(reread, REREAD_PAGES * size));
+      const savedPage = Number(await storage.get(keyPage));
+      const rawPage = savedPage >= MIN_SAVED_PAGE ? savedPage : Number(opts.pageSize ?? 5000);
       let page = Math.max(1, Math.min(MAX_GETLOGS_BLOCKS, Number.isFinite(rawPage) ? Math.floor(rawPage) : 5000));
       const known = await readPayments(keyPayments);
       const seen = new Set(known.map(pk));
       // Known payments from the blocks read again: a reorg may have moved one, and prepareSweep needs its current block.
-      const movable = new Map(known.flatMap((p, i) => (p.blockNumber !== null && p.blockNumber >= readFrom ? [[pk(p), i] as const] : [])));
+      let at = readFrom(page);
+      const movable = new Map(known.flatMap((p, i) => (p.blockNumber !== null && p.blockNumber >= at ? [[pk(p), i] as const] : [])));
       const fresh: KitPayment[] = [];
-      let at = readFrom;
       let pages = 0;
 
       while (at <= head) {
@@ -304,6 +313,10 @@ export function createStealthWalletKit(opts: StealthWalletKitOptions): StealthWa
           if (isRangeTooLargeError(e) && page > 1) {
             page = Math.max(1, Math.floor(page / 2));
             await storage.set(keyPage, String(page));
+            const next = Math.max(at, readFrom(page));
+            // Payments in blocks this skips are not read again, so a later copy must not count as a move.
+            for (const [k, i] of movable) if (known[i]!.blockNumber! >= at && known[i]!.blockNumber! < next) movable.delete(k);
+            at = next;
             continue;
           }
           throw e;

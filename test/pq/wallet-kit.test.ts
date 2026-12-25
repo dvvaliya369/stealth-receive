@@ -188,6 +188,53 @@ describe('wallet kit: one-day ERC-8441 receive integration', () => {
     }
   });
 
+  it('drops a tiny page size saved by an earlier version', async () => {
+    const c = chain();
+    const storage = memoryStorage();
+    const kit = createStealthWalletKit({ provider: c.provider, storage, account: ACCOUNT, chainId: 8453, startBlock: 10_000, pageSize: 1000 });
+
+    kit.unlock(SIG);
+    await kit.sync();
+    const key = Object.keys(storage.dump()).find((k) => k.endsWith(':cursor'))!.replace(/cursor$/, 'page');
+    storage.set(key, '1');
+    c.pay(ours.metaAddress, 1n, 19_101); // 900 blocks before the cursor
+    const r = await kit.sync();
+    expect(r.newPayments).toHaveLength(1);
+    expect(r.pages).toBe(1);
+
+    storage.set(key, '9'); // a real limit is kept, and blocks read before use at most 20 pages
+    expect((await kit.sync()).pages).toBe(20);
+  });
+
+  it('a node that refuses large pages: at most 20 pages for blocks read before, a skipped payment keeps its block', async () => {
+    const c = chain();
+    const p = c.pay(ours.metaAddress, 1n, 19_200);
+    let requests = 0;
+    const provider = {
+      async request(a: { method: string; params?: unknown[] }): Promise<unknown> {
+        if (a.method === 'eth_getLogs') {
+          const f = a.params![0] as { fromBlock: string; toBlock: string };
+          if (Number(f.toBlock) - Number(f.fromBlock) + 1 > cap) throw new Error('block range too large');
+          requests++;
+        }
+        return c.provider.request(a);
+      },
+    };
+    let cap = 1000;
+    const kit = createStealthWalletKit({ provider, storage: memoryStorage(), account: ACCOUNT, chainId: 8453, startBlock: 10_000, pageSize: 1000 });
+
+    kit.unlock(SIG);
+    expect((await kit.sync()).newPayments).toHaveLength(1);
+    c.logs.push({ ...c.logs[0]!, blockNumber: `0x${(20_003).toString(16)}` }); // announced again
+    c.setHead(20_005);
+    cap = 10;
+    requests = 0;
+    const r = await kit.sync();
+    expect(r.scannedTo).toBe(20_005);
+    expect(requests).toBeLessThanOrEqual(22);
+    expect(await kit.payments()).toEqual([expect.objectContaining({ stealthAddress: p.stealthAddress, blockNumber: 19_200 })]);
+  });
+
   it('rereadBlocks: 0 turns it off, never before startBlock, the cursor never moves back, bad values are rejected', async () => {
     const c = chain();
     const storage = memoryStorage();

@@ -28,8 +28,8 @@ Fixed (pay links)
 
 Fixed (missed payments near the chain head)
 
-* `scanPayLink` and the wallet kit's `sync()` read up to the chain head and never read those blocks again. When the node answering `eth_getLogs` was a little behind (it may return the logs it has and no error), or a reorg replaced the last blocks, a payment there was never found by later scans. Both now read the last blocks before the cursor again: 3 minutes of blocks on that chain, at least 64 (new option `rereadBlocks`, 0 turns it off). The cursor never moves back and a payment is returned once. `sync()` also updates the block of a payment a reorg moved, which `prepareSweep` needs. The funds were not lost: a scan from an earlier block finds the payment.
-* `isRangeTooLargeError` is false for "block range extends beyond current head block", the answer of current geth to a node behind the head. It was read as a too large range, so the page was halved down to 1 block and that size stayed in the cursor: later scans read 1 block per request.
+* `scanPayLink` and the wallet kit's `sync()` read up to the chain head and never read those blocks again. When the node answering `eth_getLogs` was a little behind (it may return the logs it has and no error), or a reorg replaced the last blocks, a payment there was never found by later scans. Both now read the last blocks before the cursor again: 3 minutes of blocks on that chain, at least 64 (new option `rereadBlocks`, 0 turns it off). The cursor never moves back and a payment is returned once. Both also update the block, transaction hash and log index of a payment a reorg moved; `prepareSweep` needs the block. The funds were not lost: a scan from an earlier block finds the payment.
+* `isRangeTooLargeError` is false for "block range extends beyond current head block", the answer of current geth to a node behind the head. It was read as a too large range, so the page was halved down to 1 block and that size stayed in the cursor: later scans read 1 block per request. A saved page size below 3 is now dropped and learned again, so those cursors get the full re-read too.
 
 Fixed (stealth scanner, security)
 

@@ -4,6 +4,7 @@ import { normalizeMeta, type StealthKeys } from "./meta.js";
 import { parsePayLink, type ParsedPayLink, type PayLinkChain } from "./paylink.js";
 import {
   MAX_GETLOGS_BLOCKS,
+  MIN_SAVED_PAGE,
   PAY_LINK_SCAN_MAX_PAGES,
   defaultRereadBlocks,
   payLinkScanConfig,
@@ -74,7 +75,7 @@ export type ScanPayLinkOptions = {
   /**
    * Blocks before the cursor that a resumed run reads again. Default: 3 minutes of blocks on the link's chain, at least
    * 64. A node a little behind the head may return the logs it has without an error, and a reorg can replace the last
-   * blocks; a payment there would otherwise never be found. 0 turns it off.
+   * blocks; a payment there would otherwise never be found. Uses at most half of `maxPages`. 0 turns it off.
    */
   rereadBlocks?: number;
   /** Pause between pages in ms (default 0). */
@@ -172,6 +173,9 @@ function toBlock(v: string | number | bigint, what: string): number {
 function rpcCall(rpc: Rpc, method: string, params: unknown[]): Promise<unknown> {
   return typeof rpc === "function" ? rpc({ method, params }) : rpc.request({ method, params });
 }
+
+const announcementKey = (a: Pick<ParsedAnnouncement, "stealthAddress" | "metadata" | "caller">): string =>
+  `${a.stealthAddress}|${a.metadata}|${a.caller}`.toLowerCase();
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -291,20 +295,28 @@ export async function scanPayLink(
     state = { v: 1, chain: cfg.key, recipient, from: start, lastBlock: null, found: state?.found ?? [] };
     if (kept !== undefined) state.pageSize = kept;
   }
+  if (state.lastBlock !== null && state.pageSize !== undefined && state.pageSize < MIN_SAVED_PAGE) delete state.pageSize;
 
   const seenKeys = new Set<string>();
   const countByAddress = new Map<string, number>();
   const foundAddresses = new Set<string>();
   for (const f of state.found) {
     const addr = f.stealthAddress.toLowerCase();
-    seenKeys.add(`${addr}|${f.metadata.toLowerCase()}|${f.caller.toLowerCase()}`);
+    seenKeys.add(announcementKey(f));
     countByAddress.set(addr, (countByAddress.get(addr) ?? 0) + 1);
     foundAddresses.add(addr);
   }
 
   // At most half of this run's pages go to blocks read before, so a run with tiny pages still moves forward.
-  const budget = Math.floor((maxPages * Math.min(cfg.logRange, state.pageSize ?? cfg.logRange)) / 2);
-  let a = state.lastBlock === null ? state.from : Math.max(state.from, state.lastBlock + 1 - Math.min(reread, budget));
+  const resumeAt = (s: PayLinkScanState): number => {
+    if (s.lastBlock === null) return s.from;
+    const budget = Math.floor((maxPages * Math.min(cfg.logRange, s.pageSize ?? cfg.logRange)) / 2);
+    return Math.max(s.from, s.lastBlock + 1 - Math.min(reread, budget));
+  };
+  let a = resumeAt(state);
+  // Known announcements from the blocks read again: a reorg may have moved one to another block.
+  const movable = new Map<string, ParsedAnnouncement>();
+  for (const f of state.found) if (Number(f.blockNumber) >= a) movable.set(announcementKey(f), f);
   let pages = 0;
   let checked = 0;
   while (a <= head && pages < maxPages) {
@@ -319,6 +331,10 @@ export async function scanPayLink(
         throw new PayLinkScanError(`eth_getLogs refused even a 1 block page at ${a}: ${res.range}`, state);
       }
       state.pageSize = Math.max(1, Math.floor(tried / 2));
+      const next = Math.max(a, resumeAt(state));
+      // Announcements in blocks this skips are not read again, so a later copy must not count as a move.
+      for (const [k, f] of movable) if (Number(f.blockNumber) >= a && Number(f.blockNumber) < next) movable.delete(k);
+      a = next;
       shrunk += 1;
       continue;
     }
@@ -334,8 +350,17 @@ export async function scanPayLink(
       // and sets metadataConflict without allowing unbounded memory or O(n^2) CPU growth under spam.
       const addr = hit.stealthAddress.toLowerCase();
       for (const obs of hit.announcements) {
-        const key = `${addr}|${obs.metadata.toLowerCase()}|${obs.caller.toLowerCase()}`;
-        if (seenKeys.has(key)) continue;
+        const key = announcementKey({ ...obs, stealthAddress: addr });
+        if (seenKeys.has(key)) {
+          const known = movable.get(key);
+          if (known) {
+            known.blockNumber = obs.blockNumber;
+            known.txHash = obs.txHash;
+            known.logIndex = obs.logIndex;
+            movable.delete(key);
+          }
+          continue;
+        }
         const count = countByAddress.get(addr) ?? 0;
         if (count >= MAX_ANNOUNCEMENTS_PER_ADDRESS) continue;
         seenKeys.add(key);

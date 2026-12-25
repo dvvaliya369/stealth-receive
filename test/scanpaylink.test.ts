@@ -193,15 +193,72 @@ test("read again: never before the range, never back, always forward with tiny p
   const behind = await scanPayLink("base", keys, mockRpc(head - 4, []).rpc, { cursor: state, sleep: noSleep });
   assert.equal(behind.state.lastBlock, head);
 
-  let s = { ...(await scanPayLink("base", keys, mockRpc(head, []).rpc, { fromBlock: head - 2_000, sleep: noSleep })).state, pageSize: 1 };
-  for (const maxPages of [1, 2, 40]) {
-    const r = await scanPayLink("base", keys, mockRpc(head + 500, []).rpc, { cursor: s, maxPages, sleep: noSleep });
-    assert.equal(r.pages, maxPages);
-    assert.ok(r.state.lastBlock! > s.lastBlock!, `maxPages ${maxPages}`);
-    s = { ...r.state, pageSize: 1 };
+  // The node accepts at most `cap` blocks per page. Every run moves forward, with and without a saved page size.
+  for (const cap of [1, 5, 10]) {
+    let s = (await scanPayLink("base", keys, mockRpc(head, []).rpc, { fromBlock: head - 2_000, sleep: noSleep })).state;
+    for (const maxPages of [1, 2, 40]) {
+      const r = await scanPayLink("base", keys, cappedRpc(head + 5_000, [], cap).rpc, { cursor: s, maxPages, sleep: noSleep });
+      assert.equal(r.pages, maxPages);
+      assert.ok(r.state.lastBlock! > s.lastBlock!, `cap ${cap}, maxPages ${maxPages}`);
+      s = JSON.parse(JSON.stringify(r.state));
+    }
   }
   for (const rereadBlocks of [-1, 1.5, NaN]) {
     await assert.rejects(scanPayLink("base", keys, mockRpc(head, []).rpc, { rereadBlocks }), /rereadBlocks/);
+  }
+});
+
+test("read again: a payment that a reorg moved is reported at its new block, a later copy changes nothing", async () => {
+  const keys = generateStealthKeys();
+  const head = 1_000_000;
+  const log = paymentLog(keys, head - 2);
+  const at = (block: number, logIndex: number): ChainLog => ({
+    ...log, blockNumber: "0x" + block.toString(16), transactionHash: "0x" + block.toString(16).padStart(64, "a"), logIndex: "0x" + logIndex.toString(16),
+  });
+  const first = await scanPayLink("base", keys, mockRpc(head, [log]).rpc, { fromBlock: head - 100, sleep: noSleep });
+  assert.equal(first.payments[0]!.blockNumber, head - 2);
+
+  for (const block of [head + 1, head - 5]) {
+    const cursor = JSON.parse(JSON.stringify(first.state));
+    const r = await scanPayLink("base", keys, mockRpc(head + 10, [at(block, 3), at(head + 8, 0)]).rpc, { cursor, sleep: noSleep });
+    assert.equal(r.payments.length, 1);
+    assert.equal(r.state.found.length, 1);
+    const { blockNumber, txHash, logIndex, metadataConflict, stealthPrivateKey } = r.payments[0]!;
+    assert.deepEqual([blockNumber, txHash, logIndex, metadataConflict], [block, at(block, 3).transactionHash, 3, false]);
+    assert.equal(addr(stealthPrivateKey).toLowerCase(), r.payments[0]!.stealthAddress.toLowerCase());
+  }
+  // Not moved: the original stays, although the same caller announced it again later.
+  const copy = await scanPayLink("base", keys, mockRpc(head + 10, [log, at(head + 8, 0)]).rpc, { cursor: first.state, sleep: noSleep });
+  assert.equal(copy.payments[0]!.blockNumber, head - 2);
+
+  // The same when the node refuses the page and the run skips the block of the original.
+  const old = paymentLog(keys, head - 800);
+  const known = await scanPayLink("base", keys, mockRpc(head, [old]).rpc, { fromBlock: head - 2_000, sleep: noSleep });
+  const again = { ...old, blockNumber: "0x" + (head + 3).toString(16) };
+  const skipped = await scanPayLink("base", keys, cappedRpc(head + 10, [old, again], 10).rpc, { cursor: known.state, sleep: noSleep });
+  assert.equal(skipped.payments[0]!.blockNumber, head - 800);
+});
+
+test("read again: a cursor with a tiny page size from an earlier version gets the full window and normal pages", async () => {
+  const keys = generateStealthKeys();
+  const head = 600_000_000;
+  for (const [chain, depth] of [["eth", 64], ["base", 900], ["arb", 720], ["rh", 1_800]] as const) {
+    const { state } = await scanPayLink(chain, keys, mockRpc(head, []).rpc, { fromBlock: head - 5_000, sleep: noSleep });
+    for (const pageSize of [1, 2]) {
+      const m = mockRpc(head + 3, [paymentLog(keys, head - depth + 1)]);
+      const r = await scanPayLink(chain, keys, m.rpc, { cursor: { ...state, pageSize }, sleep: noSleep });
+      assert.equal(r.payments.length, 1, `${chain} ${pageSize}`);
+      assert.equal(r.pages, 1);
+      assert.equal(r.state.pageSize, undefined);
+    }
+  }
+  // A size learned from a node with a real limit is kept.
+  const { state } = await scanPayLink("base", keys, mockRpc(head, []).rpc, { fromBlock: head - 5_000, sleep: noSleep });
+  for (const cap of [5, 10]) {
+    const learned = await scanPayLink("base", keys, cappedRpc(head + 3, [], cap).rpc, { cursor: state, sleep: noSleep });
+    const r = await scanPayLink("base", keys, cappedRpc(head + 6, [], cap).rpc, { cursor: learned.state, sleep: noSleep });
+    assert.equal(r.shrunk, 0, `cap ${cap}`);
+    assert.equal(r.state.pageSize, learned.state.pageSize);
   }
 });
 

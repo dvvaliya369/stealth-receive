@@ -102,6 +102,13 @@ export function defaultRereadBlocks(chain?: Parameters<typeof payLinkScanConfig>
   return REREAD_BLOCKS[payLinkScanConfig(chain).key];
 }
 
+/**
+ * A saved page size below this is dropped, and the size is learned again. The smallest range limit of a known provider
+ * is 5 blocks, so halving a refused page stops at 3 or more. Smaller sizes come from versions that read "block range
+ * extends beyond current head block" as a range that is too large.
+ */
+export const MIN_SAVED_PAGE = 3;
+
 function toInt(v: string | number | bigint, what: string): number {
   const n = typeof v === "string" ? Number(BigInt(v)) : Number(v);
   if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${what} must be a block number >= 0`);
